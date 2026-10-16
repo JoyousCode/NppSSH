@@ -260,7 +260,7 @@ void SSH_ConnectionOnDisconn(HWND hWnd) {    // 彻底断开连接（释放资�
 bool SSH_ConnectionIsConn(HWND hWnd) {
     return SSHConnection_IsConn(hWnd);
 }
-void SSH_ConnectionResetConn(HWND hWnd) {
+void SSH_ConnectionResetConn(HWND hWnd) {//暂未使用
     SSHConnection_ResetConn(hWnd);
 }
 bool SSH_ConnectionExecuteCommand(HWND hWnd, const std::string& cmd,bool isSequence) {

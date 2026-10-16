@@ -262,11 +262,9 @@ private:
     std::thread m_shellReaderThread;
     void ShellReaderLoop();
     std::condition_variable m_readerCv;
-    std::atomic<bool> m_waitingForPrompt{ false };//标记是否等待命令提示符（仅执行命令时为true）
     std::atomic<bool> m_stopReader{ false };
     std::atomic<bool> m_hasPendingRead{ false };
-    std::atomic<bool> m_commandFinished{ false };
-    std::atomic<bool> m_isReadingOutput{ false };//是否是持续输出
+    std::atomic<bool> m_isRawSeq{ false };
     std::string m_currentCommand;// 用于过滤命令回显
 
     // 连接线程控制：条件变量+互斥锁

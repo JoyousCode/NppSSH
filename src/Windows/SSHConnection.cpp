@@ -474,6 +474,7 @@ SSHConnection::SSHConnection(SSHConnection&& other) noexcept {
     m_stopHeartbeat.store(other.m_stopHeartbeat.load(std::memory_order_acquire), std::memory_order_release);
     m_stopReader.store(other.m_stopReader.load(std::memory_order_acquire), std::memory_order_release);
     m_hasPendingRead.store(other.m_hasPendingRead.load(std::memory_order_acquire), std::memory_order_release);
+    m_isRawSeq.store(other.m_isRawSeq.load(std::memory_order_acquire), std::memory_order_release);
     m_heartbeatThread = std::move(other.m_heartbeatThread);
     m_pConnectThread = other.m_pConnectThread;
 
@@ -488,6 +489,8 @@ SSHConnection::SSHConnection(SSHConnection&& other) noexcept {
     other.m_stopHeartbeat.store(false, std::memory_order_release);
     other.m_stopReader.store(false, std::memory_order_release);
     other.m_hasPendingRead.store(false, std::memory_order_release);
+    other.m_isRawSeq.store(false, std::memory_order_release);
+
 
     other.m_pConnectThread = nullptr;
 }
@@ -515,6 +518,8 @@ SSHConnection& SSHConnection::operator=(SSHConnection&& other) noexcept {
         m_stopHeartbeat.store(other.m_stopHeartbeat.load(std::memory_order_acquire), std::memory_order_release);
         m_stopReader.store(other.m_stopReader.load(std::memory_order_acquire), std::memory_order_release);
         m_hasPendingRead.store(other.m_hasPendingRead.load(std::memory_order_acquire), std::memory_order_release);
+        m_isRawSeq.store(other.m_isRawSeq.load(std::memory_order_acquire), std::memory_order_release);
+
         m_heartbeatThread = std::move(other.m_heartbeatThread);
         m_pConnectThread = other.m_pConnectThread;
 
@@ -529,6 +534,8 @@ SSHConnection& SSHConnection::operator=(SSHConnection&& other) noexcept {
         other.m_stopHeartbeat.store(false, std::memory_order_release);
         other.m_stopReader.store(false, std::memory_order_release);
         other.m_hasPendingRead.store(false, std::memory_order_release);
+        other.m_isRawSeq.store(false, std::memory_order_release);
+
 
         other.m_pConnectThread = nullptr;
     }
@@ -555,8 +562,6 @@ void SSHConnection::ReleaseResources() {
     {
         std::lock_guard<std::mutex> lock(m_readerMutex);
         m_stopReader.store(true, std::memory_order_release);
-        m_commandFinished.store(true, std::memory_order_release);
-        m_waitingForPrompt.store(false, std::memory_order_release);
 
         // 保存旧指针（不提前置空！）
         oldSock = m_sock;
@@ -823,8 +828,7 @@ bool SSHConnection::StartShellReader() {
     std::lock_guard<std::mutex> lock(m_readerMutex);
     // 前置检查：通道无效/已有运行线程 → 直接返回
     if ((m_shellChannel.load(std::memory_order_acquire) == nullptr) || m_shellReaderThread.joinable()) {
-        //NppSSH_LogWarnAuto("【WARN】StartShellReader 跳过：通道无效或线程已运行");
-        NppSSH_LogInfoAuto("【INFO】等待旧 ShellReader 线程自然结束");
+        NppSSH_LogInfoAuto("【INFO】通道无效或线程已运行");
         m_shellReaderThread.detach();
         return false;
     }
@@ -832,10 +836,8 @@ bool SSHConnection::StartShellReader() {
     // 重置线程控制状态
     m_stopReader.store(false, std::memory_order_release);
     m_hasPendingRead.store(false, std::memory_order_release);
-    m_commandFinished.store(false, std::memory_order_release);
-    m_waitingForPrompt.store(true, std::memory_order_release);// 标记"等待提示符"
+    m_isRawSeq.store(false, std::memory_order_release);
 
-    m_isReadingOutput.store(true, std::memory_order_release);
     m_prompt.clear(); // 清空旧提示符
 
     // 启动线程
@@ -854,7 +856,6 @@ bool SSHConnection::StartShellReader() {
 void SSHConnection::StopShellReader() {
     //std::lock_guard<std::mutex> lock(m_readerMutex);
     m_stopReader.store(true, std::memory_order_release);
-    m_waitingForPrompt.store(false, std::memory_order_release);// 取消等待提示符
     if (m_shellChannel.load(std::memory_order_acquire) == nullptr) {//通道为空直接放弃，不操作
         NppSSH_LogInfoAuto("通道为空直接放弃，不操作");
         m_shellReaderThread = std::thread();
@@ -893,6 +894,8 @@ void SSHConnection::ShellReaderLoop() {
     int retry = 0;// 重试次数
     int baseRetry = 100;//基础等待时间（ms） 100ms, 200ms, 400ms...
     const int MAX_RETRY = 20; // 足够多，不设时间兜底,目前最大尝试次数20次。指数回避每次尝试需要等待的时间
+    int CRLFChunk = 0;
+
     while (!m_stopReader.load(std::memory_order_acquire)) {
         // 实时检测 socket 是否还活着
         if ((!hwnd && !IsWindow(hwnd)) || !IsSocketAlive(m_sock)) {
@@ -902,8 +905,7 @@ void SSHConnection::ShellReaderLoop() {
 
         retry++;
         if (retry >= MAX_RETRY) {//大于十次，准备启动睡眠，指数退避的方式增加睡眠时间
-            baseRetry = std::min(100 * (1 << (retry - MAX_RETRY)), 5000);
-            //baseRetry = 100 * (1 << (retry - 1)); // 100ms, 200ms, 400ms...
+            baseRetry = std::min(100 * (1 << (retry - MAX_RETRY)), 5000);// 100ms, 200ms, 400ms...
             NppSSH_LogInfoAuto("【RETRY】-9 后 prompt 仍为空，指数退避 " +
                 std::to_string(baseRetry) + "ms，第 " +
                 std::to_string(retry) + " 次");        
@@ -941,26 +943,90 @@ void SSHConnection::ShellReaderLoop() {
         if (n > 0) {
             buf[n] = 0;
             std::string chunk(buf);
-
+            
             // 回显过滤
-            if (!m_currentCommand.empty()) {
-                std::string firstLine;
-                size_t nl = chunk.find_first_of("\r\n");
-                firstLine = (nl != std::string::npos) ? chunk.substr(0, nl) : chunk;
-                if (firstLine == m_currentCommand) {
-                    chunk = (nl != std::string::npos) ? chunk.substr(nl + 1) : "";
+            bool bRaw = m_isRawSeq.load(std::memory_order_acquire);
+            //if (!bRaw && !m_currentCommand.empty()) {
+            //    std::string firstLine;
+            //    size_t nl = chunk.find_first_of("\r\n");
+            //    firstLine = (nl != std::string::npos) ? chunk.substr(0, nl) : chunk;
+            //    if (firstLine == m_currentCommand) {
+            //        chunk = (nl != std::string::npos) ? chunk.substr(nl + 1) : "";
+            //    }
+            //    m_currentCommand.clear();
+            //}
+            
+            if (bRaw)
+            {
+                
+                // 获取末尾提示符
+                std::string lastPrompt = extractLastLine(chunk);
+                if (!lastPrompt.empty())
+                {
+                    // 原地查找倒数第二行，不新增独立函数
+                    size_t lastRnPos = chunk.rfind("\r\n");
+                    if (lastRnPos != std::string::npos && lastRnPos > 0)
+                    {
+                        // 在 lastRnPos 之前继续找前一个 \r\n
+                        size_t prevRnPos = chunk.rfind("\r\n", lastRnPos - 1);
+                        std::string penuPrompt;
+                        if (prevRnPos == std::string::npos)
+                        {
+                            penuPrompt = chunk.substr(0, lastRnPos);
+                        }
+                        else
+                        {
+                            penuPrompt = chunk.substr(prevRnPos + 2, lastRnPos - (prevRnPos + 2));
+                        }
+
+                        // 倒数第二行 和 末尾提示符一致：chunk末尾存在双提示符，删除最后一行提示符
+                        if (penuPrompt == lastPrompt)
+                        {
+                            NppSSH_LogInfoAuto("【RAW检测到重复提示符，移除末尾重复prompt】prompt=[" + lastPrompt + "]");
+                            chunk = chunk.substr(0, lastRnPos);
+                        }
+                        // 更新全局提示符
+                        m_prompt = lastPrompt;
+                        NppSSH_LogInfoAuto("【RAW更新提示符】" + m_prompt);
+                        SSH_TermHandleSetPanelPrompt(hwnd, m_prompt);
+                    }
+
+                    
                 }
-                m_currentCommand.clear();
-            }
-            std::string lastLine = extractLastLine(chunk);
-            SSH_TermHandleAppendTextHandle(hwnd, chunk);
-            SSH_TermHandleSetCommandRunning(hwnd, true);
-            if (!lastLine.empty()) {
-                m_prompt = lastLine;
-                NppSSH_LogInfoAuto("【发送执行结束信号】命令提示符："+ m_prompt);
-                SSH_TermHandleSetPanelPrompt(hwnd, m_prompt);
+                // ========== RAW ANSI序列（↑↓←→等）：只追加文本，不解析prompt，不修改m_prompt，不标记命令执行结束 ==========
+                NppSSH_LogInfoAuto("【RAW序列回显，跳过prompt解析】");
+                // 注意：raw序列不需要SetCommandRunning。
+                // raw标记一次性用完，清除，防止污染下一轮普通命令
+                //m_isRawSeq.store(false, std::memory_order_release);
                 SSH_TermHandleSetCommandRunning(hwnd, false);
             }
+            else
+            {
+                // ========== 普通回车提交命令（ls / clear等）：原有全部逻辑保留，完全不变，包含clear的ANSI清屏分支 ==========
+                SSH_TermHandleSetCommandRunning(hwnd, true);
+                std::string lastLine = extractLastLine(chunk);
+                if (!lastLine.empty()) {
+                    m_prompt = lastLine;
+                    NppSSH_LogInfoAuto("【发送执行结束信号】命令提示符：" + m_prompt);
+                    SSH_TermHandleSetPanelPrompt(hwnd, m_prompt);
+                    SSH_TermHandleSetCommandRunning(hwnd, false);
+                }
+            }
+			if (chunk == "\r\n" && CRLFChunk<2) {
+				NppSSH_LogInfoAuto("【RAW检测到纯\\r\\n，标记跳过SSH_TermHandleAppendTextHandle】");
+                if (CRLFChunk == 1) {//第二次跳过
+                    CRLFChunk = 0;
+                    continue;
+                }
+                SSH_TermHandleAppendTextHandle(hwnd, chunk);
+                CRLFChunk++;
+            }
+            else {
+                CRLFChunk = 0;
+                SSH_TermHandleAppendTextHandle(hwnd, chunk);
+            }
+            
+            //回显过滤
             retry = 0;
             baseRetry = 100;
         }
@@ -971,13 +1037,12 @@ void SSHConnection::ShellReaderLoop() {
             int err = libssh2_session_last_errno(m_session);
             // -9 处理（核心）
             if (err == LIBSSH2_ERROR_TIMEOUT) {
-                NppSSH_LogInfoAuto("【WARN】channel closed (-9)，prompt=[" + m_prompt + "]");
+                NppSSH_LogInfoAuto("【WARN】channel read timeout (-9)，prompt=[" + m_prompt + "]");
             }
             NppSSH_LogInfoAuto("【警告】无数据输出"+IntToStr(n));
         }
         
     }
-    //命中正常提示符直接跳到此处，退出while循环
 READ_THREAD_EXIT:
     NppSSH_LogInfoAuto("【结束】【结束】【结束】【结束】【结束】【结束】【结束】【结束】【结束】【结束】【结束】【结束】【结束】读线程结束");
     //if (m_shellReaderThread.joinable()) {
@@ -994,14 +1059,11 @@ bool SSHConnection::ExecuteCommand(const std::string& cmd) {
         return false;
     }
     
-    // 1. 停止旧线程（防止残留）
-    //StopShellReader();
-    //m_commandFinished.store(false, std::memory_order_release);
-    // 保存当前命令，用于过滤回显
+    // 1. 保存当前命令，用于过滤回显
     m_currentCommand = cmd;
 
     // 2. 启动本次命令的ShellReader线程
-    //StartShellReader();
+    m_isRawSeq.store(false, std::memory_order_release);
     m_hasPendingRead.store(true, std::memory_order_release);
     m_readerCv.notify_one();
 
@@ -1023,7 +1085,6 @@ bool SSHConnection::ExecuteCommand(const std::string& cmd) {
         }
         else {
             NppSSH_LogErrorAuto("【ERROR】命令发送失败");
-            //StopShellReader();
             return false;
         }
     }
@@ -1043,13 +1104,6 @@ bool SSHConnection::ExecuteCommand(const std::string& cmd) {
         NppSSH_LogErrorAuto("【ERROR】channel flush失败，命令可能未送达远端");
         // flush失败不直接return false；字节已经进libssh2缓冲，只是没推socket，允许上层继续等待输出
     }
-    //int wait = 0;
-    //while (!m_commandFinished.load(std::memory_order_acquire) &&
-    //    !m_shellReaderThread.joinable() &&
-    //    wait < 100) {
-    //    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    //    wait++;
-    //}
     NppSSH_LogInfoAuto("【OK】命令已发送，后台执行中");
     return true;
 }
@@ -1062,6 +1116,7 @@ bool SSHConnection::SendRawInput(const std::string& rawSeq)
         NppSSH_LogErrorAuto("【SendRawInput】连接/通道无效");
         return false;
     }
+    m_isRawSeq.store(true, std::memory_order_release);//原始序列
     m_hasPendingRead.store(true, std::memory_order_release);
     m_readerCv.notify_one();
 
@@ -2238,7 +2293,7 @@ bool SSHConnection_IsConn(HWND hWnd) {
     return false;
 }
 
-void SSHConnection_ResetConn(HWND hWnd) {
+void SSHConnection_ResetConn(HWND hWnd) {//暂未使用
     // 第一步：使用工具函数判断 hWnd 是否存在，不存在直接返回
     if (!IsHWndExists(hWnd)) {
         return;
@@ -2279,7 +2334,6 @@ bool SSHConnection_ExecuteCommand(HWND hWnd, const std::string& cmd,bool isSeque
         NppSSH_LogErrorAuto("命令执行失败，当前未连接");
         return false;
     }
-    //NppSSH_LogInfoAuto("准备执行命令！！！！！！！");
     // 5. 已连接 → 执行命令并返回结果
     if (isSequence) {
         return conn->SendRawInput(cmd);

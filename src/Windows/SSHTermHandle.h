@@ -53,6 +53,44 @@ class SSHTermHandle {
 public:
     SSHTermHandle();
     ~SSHTermHandle();
+
+    //// 追加单个宽字符到 _cmd，wchar_t → UTF8，追加
+    //void AppendCmdWChar(wchar_t ch)
+    //{
+    //    std::string cur(GetCmd());
+    //    std::string utf8Ch = WStringToUTF8(std::wstring(1, ch));
+    //    cur += utf8Ch;
+    //    SetCmd(cur.c_str());
+    //}
+
+    //// UTF8安全退格：删除【最后一个Unicode码点】，不是删1字节！兼容中文(3字节)、emoji(4字节)
+    //void BackspaceCmdChar()
+    //{
+    //    std::string cur(GetCmd());
+    //    if (cur.empty())
+    //        return;
+
+    //    // UTF8向前找码点起始字节
+    //    size_t pos = cur.size() - 1;
+    //    while (pos > 0 && (cur[pos] & 0xC0) == 0x80)
+    //    {
+    //        --pos;
+    //    }
+    //    cur.resize(pos);
+    //    SetCmd(cur.c_str());
+    //}
+
+    //// 从utf8字节偏移截断_cmd
+    //void EraseCmdFromPos(size_t utf8BytePos)
+    //{
+    //    std::string cur(GetCmd());
+    //    if (utf8BytePos < cur.size())
+    //    {
+    //        cur.resize(utf8BytePos);
+    //        SetCmd(cur.c_str());
+    //    }
+    //}
+
     // 子类化终端编辑框过程监听
     static LRESULT CALLBACK TerminalEditProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
     // 初始化终端编辑框（迁移自initPanel的编辑框创建逻辑）
@@ -85,8 +123,13 @@ public:
     WNDPROC GetOldEditProc() const { return _oldEditProc; }
     void SetIsCommandRunning(bool isCommandRunning) { _isCommandRunning = isCommandRunning; }
     const bool GetIsCommandRunning() const { return _isCommandRunning; }
+    void Set_IsCommandhistory(bool isCommandhistory) { _isCommandhistory = isCommandhistory; }
+    const bool Get_IsCommandhistory() const { return _isCommandhistory; }
     HWND Get_hwndParent() const { return _hwndParent; }
-
+    void SetSkipLineAfterOSC(bool v) { _bSkipLineAfterOSC = v; }
+    bool GetSkipLineAfterOSC() const { return _bSkipLineAfterOSC; }
+    void SetRenderingOutput(bool v) { _bRenderingOutput = v; }
+    bool GetRenderingOutput() const { return _bRenderingOutput; }
 
     // 解析 ANSI 转义序列（核心：提取颜色并设置文本颜色）
     void SetPTYType(const std::string& ptyType);
@@ -116,7 +159,11 @@ private:
     std::string _prompt;               // 命令提示符（迁移自Prompt）
     WNDPROC _oldEditProc = nullptr; // 传统子类化保存旧过程
     bool _isCommandRunning = false; // 标记后台命令是否正在执行
-
+    bool _isCommandhistory = false; // 标记是否历史命令
+    bool _bSkipLineAfterOSC = false;
+    bool _bRenderingOutput = false;
+	int count = 0; // 计数器，用于调试或其他用途
+    std::string _oscBuf; // OSC序列缓存
 };
 
 

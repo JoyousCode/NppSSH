@@ -255,32 +255,6 @@ void SSHTermHandle::StoreTerminalContent(const std::string& str)
     _oldStoreContent += wStr;
 }
 
-//void SSHTermHandle::StoreTerminalContent(wchar_t ch)
-//{
-//    //_oldStoreContent += ch; // 旧：全文累加，删掉
-//    if (ch == L'\n' || ch == L'\r')
-//    {
-//        // 换行：结束当前行，清空缓存，准备新一行
-//        _oldStoreContent.clear();
-//    }
-//    else
-//    {
-//        // 普通字符：追加到【仅最后一行缓存】
-//        _oldStoreContent += ch;
-//    }
-//}
-//
-//void SSHTermHandle::StoreTerminalContent(const std::string& str)
-//{
-//    if (str.empty())
-//        return;
-//    std::wstring wStr = UTF8ToWstring(str);
-//    //_oldStoreContent += wStr; //旧全文拼接，替换下面逻辑
-//    for (wchar_t ch : wStr)
-//    {
-//        StoreTerminalContent(ch); // 复用单字符版本，统一逻辑
-//    }
-//}
 
 #define ID_UNDO     1001
 #define ID_CUT      1002
@@ -433,219 +407,373 @@ LRESULT CALLBACK SSHTermHandle::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wPa
         s_bProcessingMsg = false;
         return res;
     case WM_APPEND_OUTPUT_TEXT:
+    {
         NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】分支已进入");
-        {
-            std::wstring* pText = (std::wstring*)lParam;
-            if (!pText) {
-                NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】lParam 为空，直接返回");
-                s_bProcessingMsg = false;
-                return 0;
-            }
-            NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】收到文本，长度=" + IntToStr((int)pText->size()));
+        std::wstring* pText = (std::wstring*)lParam;
+        if (!pText) {
+            NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】lParam 为空，直接返回");
+            s_bProcessingMsg = false;
+            return 0;
+        }
+        NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】收到文本，长度=" + IntToStr((int)pText->size()));
 
-            // 打印每个字符的 Unicode 编码（比如 ✅ 的编码是 0x2705）
-            std::string charCodes;
-            for (wchar_t ch : *pText) {
-                charCodes += "0x" + IntToHexStr((DWORD)ch) + " ";
-            }
-            NppSSH_LogInfoAuto("【宽字符编码】" + charCodes);
+        // 打印每个字符的 Unicode 编码（比如 ✅ 的编码是 0x2705）
+        std::string charCodes;
+        for (wchar_t ch : *pText) {
+            charCodes += "0x" + IntToHexStr((DWORD)ch) + " ";
+        }
+        NppSSH_LogInfoAuto("【宽字符编码】" + charCodes);
+        terminal->SetRenderingOutput(true);
+        //std::wstring text = *pText;
 
-            std::wstring text = *pText;
-            //text = CleanAnsiEscapeSequences(text);
+        //解析颜色
+        std::wstring raw = *pText;
+        delete pText; // 提前释放，避免内存泄漏
 
-            //解析颜色
-            // 步骤1：先全量清理非法字符和ANSI序列（核心修复）
-            //std::wstring rawText = CleanAnsiEscapeSequences(*pText);
-            std::wstring raw = *pText;
-            delete pText; // 提前释放，避免内存泄漏
+        // 步骤2：解析ANSI颜色序列（仅处理合法颜色控制）
+        //===== 临时测试：手动拼接 \e[34mTEST\e[0m 强制蓝色，测试上色是否可用
+        //raw = L"\x1B[34mtest_blue\x1B[0m\n" + raw;
 
-            // 步骤2：解析ANSI颜色序列（仅处理合法颜色控制）
-            //===== 临时测试：手动拼接 \e[34mTEST\e[0m 强制蓝色，测试上色是否可用
-    //raw = L"\x1B[34mtest_blue\x1B[0m\n" + raw;
+        char tmpLog[512] = { 0 };
+        sprintf(tmpLog, "【原始接收字符串长度:%d】", (int)raw.size());
+        //NppSSH_LogInfoAuto(tmpLog);
 
-            char tmpLog[512] = { 0 };
-            sprintf(tmpLog, "【原始接收字符串长度:%d】", (int)raw.size());
-            //NppSSH_LogInfoAuto(tmpLog);
+        std::wstring ansiBuf;
+        bool inCSI = false;
+        bool inOSC = false;
+        bool pendingNewColor = false;
 
-            std::wstring ansiBuf;
-            bool inCSI = false;
-            bool inOSC = false;
-            bool pendingNewColor = false;
+        CHARFORMAT2W curCf = { 0 };
+        curCf.cbSize = sizeof(curCf);
+        curCf.dwMask = CFM_COLOR | CFM_BOLD;
+        curCf.crTextColor = RGB(0, 0, 0);
+        curCf.crBackColor = RGB(255, 255, 255);
+        curCf.dwEffects = 0;
 
-            CHARFORMAT2W curCf = { 0 };
-            curCf.cbSize = sizeof(curCf);
-            curCf.dwMask = CFM_COLOR | CFM_BOLD;
-            curCf.crTextColor = RGB(0, 0, 0);
-            curCf.crBackColor = RGB(255, 255, 255);
-            curCf.dwEffects = 0;
-
-            // 【优化点：重构DrawChar，先设格式再写入字符，pendingNewColor前置消耗】
-            auto DrawChar = [&](wchar_t ch)
-                {
-                    char logBuf[256] = { 0 };
-                    sprintf(logBuf, "【DrawChar输出字符:%c | pendingNewColor:%d】", (char)ch, pendingNewColor);
-                    //NppSSH_LogInfoAuto(logBuf);
-
-                    wchar_t buf[2] = { ch,0 };
-                    int pos = GetWindowTextLengthW(hWnd);
-
-                    // 优化时序：光标定位→应用颜色→写入字符，保证字符使用最新颜色
-                    SendMessageW(hWnd, EM_SETSEL, pos, pos);
-                    // 存在待生效新颜色，立刻应用到当前选中区域
-                    if (pendingNewColor)
-                    {
-                        SendMessageW(hWnd, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&curCf);
-                        //NppSSH_LogInfoAuto("【本字符是ANSI后首字符，用完新色标记，pendingNewColor=false】");
-                        pendingNewColor = false;
-                    }
-                    // 写入单个字符
-                    SendMessageW(hWnd, EM_REPLACESEL, FALSE, (LPARAM)buf);
-                    // 光标移动到末尾
-                    int newEnd = GetWindowTextLengthW(hWnd);
-                    SendMessageW(hWnd, EM_SETSEL, newEnd, newEnd);
-
-                    terminal->StoreTerminalContent(ch);
-
-                };
-
-            // 整段循环前统一关闭只读，避免单次DrawChar反复开关（高频丢色诱因）
-            //SendMessageW(hWnd, EM_SETREADONLY, FALSE, 0);废除：重复只读设置会输入法锁定
-
-            int idx = 0;
-            for (wchar_t ch : raw)
+        // 先设格式再写入字符，pendingNewColor前置消耗
+        auto DrawChar = [&](wchar_t ch)
             {
-                char logBuf[512] = { 0 };
-                sprintf(logBuf, "【循环下标%d | 当前字符:%c | inCSI:%d pendingNewColor:%d】", idx++, (char)ch, inCSI, pendingNewColor);
-                //NppSSH_LogInfoAuto(logBuf);
-
-                if (!inCSI && !inOSC && ch == L'\x1B')
+                if (ch == L'\r')
                 {
-                    //NppSSH_LogInfoAuto("【捕获ESC起始符】");
-                    ansiBuf.clear();
-                    ansiBuf += ch;
-                    continue;
+                    NppSSH_LogInfoAuto("【DrawChar拦截丢弃 \\r】");
+                    return;
                 }
-                if (ansiBuf.size() == 1 && ansiBuf[0] == L'\x1B')
+                char logBuf[256] = { 0 };
+                sprintf(logBuf, "【DrawChar输出字符:%c | pendingNewColor:%d】", (char)ch, pendingNewColor);
+                NppSSH_LogInfoAuto(logBuf);
+
+                wchar_t buf[2] = { ch,0 };
+                DWORD cp;
+                SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cp, NULL);
+
+                // 获取本行的结束位置
+                LONG lastLineStart = GetLastLineGlobalStart(hWnd);
+                std::wstring fullText(GetWindowTextLengthW(hWnd) + 1, 0);
+                GetWindowTextW(hWnd, &fullText[0], GetWindowTextLengthW(hWnd) + 1);
+                size_t nlPos = fullText.find(L'\n', cp);
+                DWORD lineEnd = (nlPos == std::wstring::npos) ? (DWORD)fullText.size() : (DWORD)nlPos;
+                // 如果光标还没有到行尾：选中当前光标下的1字符，实现覆盖（模拟VT overwrite）
+                if (cp < lineEnd)
                 {
-                    if (ch == L'[') {
-                        //NppSSH_LogInfoAuto("【进入CSI序列】");
-                        inCSI = true; ansiBuf += ch; continue;
-                    }
-                    else if (ch == L']') {
-                        //NppSSH_LogInfoAuto("【进入OSC序列】");
-                        inOSC = true; ansiBuf += ch; continue;
-                    }
-                    else
-                    {
-                        //NppSSH_LogInfoAuto("【孤立ESC字符，直接输出】");
-                        DrawChar(ansiBuf[0]);
-                        ansiBuf.clear();
-                        DrawChar(ch);
-                        continue;
-                    }
-                }
-                if (inOSC)
-                {
-                    ansiBuf += ch;
-                    if (ch == L'\x07') {
-                        //NppSSH_LogInfoAuto("【OSC序列结束】");
-                        inOSC = false; ansiBuf.clear();
-                    }
-                    continue;
-                }
-                if (inCSI)
-                {
-                    ansiBuf += ch;
-                    bool letterEnd = ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z'));
-                    bool otherEnd = !((ch >= L'0' && ch <= L'9') || ch == L';' || ch == L'?');
-
-                    if (letterEnd || otherEnd)
-                    {
-                        if (ch == L'J')
-                        {
-                            NppSSH_LogInfoAuto("【检测到ANSI清屏指令，执行清空】");
-                            // 调用外部清屏接口
-                            terminal->executeClear();
-                        }
-
-                        char log1[512] = { 0 };
-                        sprintf(log1, "【CSI序列结束，结束字符:%c】", (char)ch);
-                        //NppSSH_LogInfoAuto(log1);
-
-                        CHARFORMAT2W tmpCf = curCf;
-                        if (terminal) terminal->ParseAnsiParseOnly(ansiBuf, tmpCf);
-                        curCf = tmpCf;
-
-                        char log2[512] = { 0 };
-                        sprintf(log2, "【ANSI解析完成，更新颜色R:%d G:%d B:%d，置pendingNewColor=true】",
-                            GetRValue(curCf.crTextColor), GetGValue(curCf.crTextColor), GetBValue(curCf.crTextColor));
-                        //NppSSH_LogInfoAuto(log2);
-
-                        pendingNewColor = true;
-                        inCSI = false;
-                        ansiBuf.clear();
-
-                        if (!letterEnd)
-                        {
-                            //NppSSH_LogInfoAuto("【非字母结束符，输出当前控制字符】");
-                            DrawChar(ch);
-                        }
-                        else
-                        {
-                            //NppSSH_LogInfoAuto("【字母m结束符，丢弃本字符，不Draw】");
-                        }
-                        continue;
-                    }
-                    continue;
-                }
-
-                // 普通可见字符直接绘制（pendingNewColor在DrawChar内部前置消耗）
-                DrawChar(ch);
-            }
-
-            // 【优化：循环结束兜底，处理残留孤立ESC，避免隐形字符吞首字符】
-            if (!ansiBuf.empty())
-            {
-                NppSSH_LogInfoAuto("【存在未闭合ANSI缓存，输出残留ESC】");
-                for (auto ch : ansiBuf)
-                    DrawChar(ch);
-                ansiBuf.clear();
-            }
-
-            // 循环全部结束后恢复只读+滚动光标
-            //SendMessageW(hWnd, EM_SETREADONLY, TRUE, 0);// 废除：重复只读设置会输入法锁定
-
-            // 写完所有字符后自动滚动光标
-            SendMessageW(hWnd, EM_SCROLLCARET, 0, 0);
-            NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】追加完成");
-
-            // 直接赋值更新，读取RichEdit全部文本，截取最后一行
-            std::wstring terminalLastLine;
-            int totalLen = GetWindowTextLengthW(hWnd);
-            if (totalLen > 0)
-            {
-                std::wstring fullText(totalLen + 1, 0);
-                GetWindowTextW(hWnd, &fullText[0], totalLen + 1);
-                size_t lastNL = fullText.find_last_of(L"\n");
-                if (lastNL == std::wstring::npos)
-                {
-                    terminalLastLine = fullText;
+                    SendMessageW(hWnd, EM_SETSEL, cp, cp + 1);
                 }
                 else
                 {
-                    terminalLastLine = fullText.substr(lastNL + 1);
+                    SendMessageW(hWnd, EM_SETSEL, cp, cp);
+                }
+
+                if (pendingNewColor)
+                {
+                    SendMessageW(hWnd, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&curCf);
+                    pendingNewColor = false;
+                }
+                SendMessageW(hWnd, EM_REPLACESEL, FALSE, (LPARAM)buf);
+
+                terminal->StoreTerminalContent(ch);
+            };
+
+        int idx = 0;
+        for (wchar_t ch : raw)
+        {
+    //        if (raw.size() == 2 && raw[0] == L'\r' && raw[1] == L'\n')
+    //        {
+    //            NppSSH_LogInfoAuto("【去除回车符保留换行符】【去除回车符保留换行符】【去除回车符保留换行符】");
+				//ch = raw[1]; // 仅保留换行符
+    //        }
+            if (ch == L'\r')
+            {
+                NppSSH_LogInfoAuto("【去除回车符】【去除回车符】【去除回车符】");
+                idx++;
+                continue;
+            }
+            char logBuf[512] = { 0 };
+            sprintf(logBuf, "【循环下标%d | 当前字符:%c | inCSI:%d pendingNewColor:%d】", idx++, (char)ch, inCSI, pendingNewColor);
+            //NppSSH_LogInfoAuto(logBuf);
+            
+            if (!inCSI && !inOSC && ch == L'\x1B')
+            {
+                //NppSSH_LogInfoAuto("【捕获ESC起始符】");
+                ansiBuf.clear();
+                ansiBuf += ch;
+                continue;
+            }
+            if (ansiBuf.size() == 1 && ansiBuf[0] == L'\x1B')
+            {
+                if (ch == L'[') {
+                    //NppSSH_LogInfoAuto("【进入CSI序列】");
+                    inCSI = true; ansiBuf += ch; continue;
+                }
+                else if (ch == L']') {
+                    //NppSSH_LogInfoAuto("【进入OSC序列】");
+                    inOSC = true; ansiBuf += ch; continue;
+                }
+                else
+                {
+                    //NppSSH_LogInfoAuto("【孤立ESC字符，直接输出】");
+                    DrawChar(ansiBuf[0]);
+                    ansiBuf.clear();
+                    DrawChar(ch);
+                    continue;
                 }
             }
-            terminal->SetStoreContent(terminalLastLine);
+            if (inOSC)
+            {
+                ansiBuf += ch;
+                if (ch == L'\x07') {
+                    //NppSSH_LogInfoAuto("【OSC序列结束】");
+                    inOSC = false; ansiBuf.clear();
+                }
+                continue;
+            }
+            if (inCSI)
+            {
+                ansiBuf += ch;
+                bool letterEnd = ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z'));
+                bool otherEnd = !((ch >= L'0' && ch <= L'9') || ch == L';' || ch == L'?');
+
+                if (letterEnd || otherEnd)
+                {
+                    if (ch == L'J')
+                    {
+                        NppSSH_LogInfoAuto("【检测到ANSI清屏指令，执行清空】");
+                        // 调用外部清屏接口
+                        terminal->executeClear();
+                        terminal->SetCmd(""); //清屏，清空命令缓存
+                    }
+                    if (ch == L'K')
+                    {
+                        NppSSH_LogInfoAuto("【CSI EL \\e[K，清除光标到本行末尾】");
+                        // 获取当前RichEdit光标位置
+                        DWORD cp = 0;
+                        SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cp, NULL);
+                        int totalTextLen = GetWindowTextLengthW(hWnd);
+                        std::wstring fullText(totalTextLen + 1, 0);
+                        GetWindowTextW(hWnd, &fullText[0], totalTextLen + 1);
+                        size_t nlPos = fullText.find(L'\n', cp);
+                        DWORD lineEnd = (nlPos == std::wstring::npos) ? (DWORD)fullText.size() : (DWORD)nlPos;
+                        
+                        //强制cp不能小于提示符末尾，避免EL从prompt中间删除
+                        std::string promptStr = terminal->GetPrompt();
+                        std::wstring wPrompt = UTF8ToWstring(promptStr);
+                        LONG promptEndCp = GetLastLineGlobalStart(hWnd) + (LONG)wPrompt.size();
+                        if (cp < (DWORD)promptEndCp)
+                        {
+                            cp = (DWORD)promptEndCp;
+                        }
+                        NppSSH_LogInfoAuto("【EL调试】cp=" + IntToStr(cp) + " lineEnd=" + IntToStr(lineEnd));
+
+                        if (cp < lineEnd)
+                        {
+                            SendMessageW(hWnd, EM_SETSEL, cp, lineEnd);
+                            SendMessageW(hWnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
+                            SendMessageW(hWnd, EM_SETSEL, cp, cp);
+                            NppSSH_LogInfoAuto("【EL执行成功，清除光标后本行所有字符】");
+                        }
+                        else {
+                            NppSSH_LogInfoAuto("【EL无需执行，光标已经在行尾】");
+                        }
+                    }
+                    if (ch == L'D')
+                    {
+                        // CSI \e[nD 光标左移 n格，只移动光标，绝不修改UI文字！Putty行为
+                        NppSSH_LogInfoAuto("【CSI D \\e[nD 光标左移，仅移动光标，禁止删字符】");
+                        int moveCnt = 1;
+                        size_t numStart = ansiBuf.find(L'[');
+                        if (numStart != std::wstring::npos)
+                        {
+                            std::wstring numStr = ansiBuf.substr(numStart + 1, ansiBuf.size() - numStart - 2);
+                            if (!numStr.empty())
+                            {
+                                moveCnt = _wtoi(numStr.c_str());
+                                if (moveCnt < 1) moveCnt = 1;
+                            }
+                        }
+                        DWORD cp = 0;
+                        SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cp, NULL);
+                        LONG lastLineGlobalStart = GetLastLineGlobalStart(hWnd);
+                        // 不能越过提示符起始位置
+                        for (int i = 0;i < moveCnt;i++)
+                        {
+                            if (cp > (DWORD)lastLineGlobalStart)
+                                cp--;
+                        }
+                        SendMessageW(hWnd, EM_SETSEL, cp, cp);
+                    }
+                    else if (ch == L'C')
+                    {
+                        // CSI \e[nC 光标右移 n格，仅移动光标，不修改UI文字
+                        NppSSH_LogInfoAuto("【CSI C \\e[nC 光标右移，仅移动光标，禁止删字符】");
+                        int moveCnt = 1;
+                        size_t numStart = ansiBuf.find(L'[');
+                        if (numStart != std::wstring::npos)
+                        {
+                            std::wstring numStr = ansiBuf.substr(numStart + 1, ansiBuf.size() - numStart - 2);
+                            if (!numStr.empty())
+                            {
+                                moveCnt = _wtoi(numStr.c_str());
+                                if (moveCnt < 1) moveCnt = 1;
+                            }
+                        }
+                        DWORD cp = 0;
+                        SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cp, NULL);
+                        std::wstring fullText(GetWindowTextLengthW(hWnd) + 1, 0);
+                        GetWindowTextW(hWnd, &fullText[0], GetWindowTextLengthW(hWnd) + 1);
+                        size_t nlPos = fullText.find(L'\n', cp);
+                        DWORD lineEnd = (nlPos == std::wstring::npos) ? (DWORD)fullText.size() : (DWORD)nlPos;
+
+                        for (int i = 0;i < moveCnt;i++)
+                        {
+                            if (cp < lineEnd)
+                                cp++;
+                        }
+                        SendMessageW(hWnd, EM_SETSEL, cp, cp);
+                    }else if (ch == L'P'){
+                        NppSSH_LogInfoAuto("【CSI DCH \\e[nP 删除字符】");
+                        // ansiBuf 是完整CSI串，例如 L"\x1B[1P"
+                        // 解析数字n；DCH n：删除光标位置往后n个字符；默认n=1
+                        int delCnt = 1;
+                        size_t numStart = ansiBuf.find(L'[');
+                        if (numStart != std::wstring::npos)
+                        {
+                            std::wstring numStr = ansiBuf.substr(numStart + 1, ansiBuf.size() - numStart - 2);
+                            if (!numStr.empty())
+                            {
+                                delCnt = _wtoi(numStr.c_str());
+                                if (delCnt < 1) delCnt = 1;
+                            }
+                        }
+                        DWORD cp = 0;
+                        SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cp, NULL);
+                        LONG lastLineGlobalStart = GetLastLineGlobalStart(hWnd);
+                        int totalTextLen = GetWindowTextLengthW(hWnd);
+                        std::wstring fullText(totalTextLen + 1, 0);
+                        GetWindowTextW(hWnd, &fullText[0], totalTextLen + 1);
+                        size_t nlPos = fullText.find(L'\n', cp);
+                        DWORD lineEnd = (nlPos == std::wstring::npos) ? (DWORD)fullText.size() : (DWORD)nlPos;
+
+                        DWORD delEnd = cp + delCnt;
+                        if (delEnd > lineEnd)
+                            delEnd = lineEnd; // 不能超出本行末尾，保护不跨换行
+
+                        if (cp < delEnd)
+                        {
+                            SendMessageW(hWnd, EM_SETSEL, cp, delEnd);
+                            SendMessageW(hWnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
+                            SendMessageW(hWnd, EM_SETSEL, cp, cp); // 删除完成，光标保持原位（DCH语义）
+                        }
+                    }
+                    else
+                    {
+                        // m 和其他CSI结尾，只解析颜色，无编辑动作
+                        CHARFORMAT2W tmpCf = curCf;
+                        if (terminal) terminal->ParseAnsiParseOnly(ansiBuf, tmpCf);
+                        curCf = tmpCf;
+                        pendingNewColor = true;
+                    }
+
+                    char log1[512] = { 0 };
+                    sprintf(log1, "【CSI序列结束，结束字符:%c】", (char)ch);
+                    //NppSSH_LogInfoAuto(log1);
+
+                    //CHARFORMAT2W tmpCf = curCf;
+                    //if (terminal) terminal->ParseAnsiParseOnly(ansiBuf, tmpCf);
+                    //curCf = tmpCf;
+
+                    char log2[512] = { 0 };
+                    sprintf(log2, "【ANSI解析完成，更新颜色R:%d G:%d B:%d，置pendingNewColor=true】",
+                        GetRValue(curCf.crTextColor), GetGValue(curCf.crTextColor), GetBValue(curCf.crTextColor));
+                    //NppSSH_LogInfoAuto(log2);
+
+                    inCSI = false;
+                    ansiBuf.clear();
+
+                    if (!letterEnd)
+                    {
+                        //NppSSH_LogInfoAuto("【非字母结束符，输出当前控制字符】");
+                        //DrawChar(ch);
+                    }
+                    else
+                    {
+                        //NppSSH_LogInfoAuto("【字母m结束符，丢弃本字符，不Draw】");
+                    }
+                    continue;
+                }
+                continue;
+            }
+
+            if (ch == L'\x07')
+            {
+                // BEL响铃，不绘制任何字符，只蜂鸣，直接跳过DrawChar
+                NppSSH_LogInfoAuto("【BEL 0x07 终端蜂鸣】");
+                MessageBeep(MB_ICONASTERISK);
+                continue;
+            }
+            if (ch == L'\x08')
+            {
+                DWORD cp = 0;
+                SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cp, NULL);
+                std::string promptStr = terminal->GetPrompt();
+                std::wstring wPrompt = UTF8ToWstring(promptStr);
+                LONG promptEndCp = GetLastLineGlobalStart(hWnd) + (LONG)wPrompt.size();;
+                if (cp > (DWORD)promptEndCp)
+                {
+                    cp--;
+                    SendMessageW(hWnd, EM_SETSEL, cp, cp);
+                }
+                continue;
+            }
+
+            // 普通可见字符直接绘制（pendingNewColor在DrawChar内部前置消耗）
+            DrawChar(ch);
         }
+        
+        // 【循环结束兜底，处理残留孤立ESC，避免隐形字符吞首字符】
+        if (!ansiBuf.empty())
+        {
+            NppSSH_LogInfoAuto("【存在未闭合ANSI缓存，输出残留ESC】");
+            for (auto ch : ansiBuf)
+                DrawChar(ch);
+            ansiBuf.clear();
+        }
+
+        // 循环全部结束后恢复只读+滚动光标
+        //SendMessageW(hWnd, EM_SETREADONLY, TRUE, 0);// 废除：重复只读设置会输入法锁定
+
+        // 写完所有字符后自动滚动光标
+        SendMessageW(hWnd, EM_SCROLLCARET, 0, 0);
+        NppSSH_LogInfoAuto("【WM_APPEND_OUTPUT_TEXT】追加完成");
+        terminal->SetRenderingOutput(false);
+        
         s_bProcessingMsg = false;
         return 0;
+    }
+        
 
     case WM_NOTIFY:
     {
         NMHDR* pNmh = reinterpret_cast<NMHDR*>(lParam);
         // 选区发生任何变化：单选/多选/Shift/CTRL+A全选全部触发
-        if (pNmh->code == EN_SELCHANGE && !s_bProcessingMsg)
+        if (pNmh->code == EN_SELCHANGE && !s_bProcessingMsg && !terminal->GetRenderingOutput())
         {
 
             DWORD selStart = 0, selEnd = 0;
@@ -794,42 +922,33 @@ LRESULT CALLBACK SSHTermHandle::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wPa
         }
 
         // 2. 检查是否在可编辑区域
-        bool canEdit = terminal->IsCursorInEditableArea();
+        std::string promptStr = terminal->GetPrompt();
+        bool canEdit = !promptStr.empty();
+        //bool canEdit = terminal->IsCursorInEditableArea();
 
-        // 3. 左右方向键放行
-        if (msg == WM_KEYDOWN && (wParam == VK_LEFT || wParam == VK_RIGHT)) {
-            res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
-            NppSSH_LogInfoAuto("【放行】左右方向键操作！wParam=" + IntToStr(wParam));
-            s_bProcessingMsg = false;
-            return res;
-        }
-
-        // 4. 上下方向键拦截
-        if (msg == WM_KEYDOWN && (wParam == VK_UP || wParam == VK_DOWN) && canEdit) {
-            if (terminal->GetPTYFeatures().supportCursorMove) {
-                NppSSH_LogInfoAuto("调用远程服务器的历史记录，待实现去远程服务查询历史命令");
-                std::string promptStr = terminal->GetPrompt();
-                std::wstring wPrompt = UTF8ToWstring(promptStr);
-                if (wPrompt.length() != 20) {
-                    res = 0;
-                    return res;
-                }
-                NppSSH_LogInfoAuto("【拦截】上下方向键 wParam=" + IntToStr(wParam));
-                std::string sendSeq;
-                if (wParam == VK_UP)
-                    sendSeq = "\033[A";
-                else
-                    sendSeq = "\033[B";
-                std::thread([terminal, sendSeq]() {
-                    bool result = SSH_ConnectionExecuteCommand(terminal->_hwndParent, sendSeq, true);
-                    }).detach();
-
-                res = 0;
-            }
-            else {
-                // 不支持光标移动的PTY（如dumb），放行上下键
+        // 3. 方向键：上下左右，全部发送raw序列给远端PTY
+        if (msg == WM_KEYDOWN && (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_LEFT || wParam == VK_RIGHT)) {
+            if (!canEdit)
+            {
+                // 无提示符，放行原生RichEdit滚动
                 res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
+                s_bProcessingMsg = false;
+                return res;
             }
+            NppSSH_LogInfoAuto("【统一PTY模式】方向键，发送远端PTY");
+            std::string sendSeq;
+            if (wParam == VK_UP)
+                sendSeq = "\033[A";
+            else if (wParam == VK_DOWN)
+                sendSeq = "\033[B";
+            else if (wParam == VK_LEFT)
+                sendSeq = "\033[D";
+            else if (wParam == VK_RIGHT)
+                sendSeq = "\033[C";
+            std::thread([terminal, sendSeq]() {
+                SSH_ConnectionExecuteCommand(terminal->_hwndParent, sendSeq, true);
+                }).detach();
+            res = 0;
             s_bProcessingMsg = false;
             return res;
         }
@@ -848,13 +967,11 @@ LRESULT CALLBACK SSHTermHandle::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wPa
         bool isPasteHotkey = (msg == WM_KEYDOWN &&
             ((GetKeyState(VK_CONTROL) < 0 && wParam == 'V') ||
                 (GetKeyState(VK_SHIFT) < 0 && wParam == VK_INSERT)));
-        // 5. 粘贴处理
-        if ((msg == WM_PASTE || isPasteHotkey) && terminal->IsCursorInEditableArea())
+        // 4.粘贴：剪贴板内容转为UTF8，逐段发送raw到PTY，本地cmd镜像============
+        if ((msg == WM_PASTE || isPasteHotkey) && canEdit)
         {
-            NppSSH_LogInfoAuto("【进入粘贴处理】");
+            NppSSH_LogInfoAuto("【粘贴，统一发送PTY raw序列】");
             std::wstring pasteStr;
-
-            //1、直接从剪贴板取出粘贴内容
             if (OpenClipboard(hWnd))
             {
                 HANDLE hData = GetClipboardData(CF_UNICODETEXT);
@@ -866,355 +983,234 @@ LRESULT CALLBACK SSHTermHandle::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wPa
                 }
                 CloseClipboard();
             }
-
-            // 无粘贴内容直接放行原生逻辑
             if (pasteStr.empty())
             {
                 res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
                 s_bProcessingMsg = false;
                 return res;
             }
+            // 宽字符转UTF8，发送给PTY
+            std::string utf8Paste = WStringToUTF8(pasteStr);
+            std::thread([terminal, utf8Paste]() {
+                SSH_ConnectionExecuteCommand(terminal->_hwndParent, utf8Paste, true);
+                }).detach();
 
-            // =====【改造：和字符/删除逻辑统一，复用工具函数】=====
+            // 本地cmd镜像同步（仅镜像，不作为主数据源）
             DWORD cursorPos = 0;
             SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cursorPos, NULL);
-
             LONG lastLineGlobalStart = GetLastLineGlobalStart(hWnd);
-            std::string promptStr = terminal->GetPrompt();
             std::wstring wPrompt = UTF8ToWstring(promptStr);
             int promptLen = static_cast<int>(wPrompt.length());
-
             int localCursorInLine = static_cast<int>(cursorPos) - static_cast<int>(lastLineGlobalStart);
             int cursorInCmdPos = localCursorInLine - promptLen;
-            // =====================================================
-
             std::string currentCmd = terminal->GetCmd();
-
-            // 起始下标边界修正
-            int insertIdx = cursorInCmdPos;
-            const int maxLegalPos = static_cast<int>(currentCmd.size());
-            if (insertIdx < 0) insertIdx = 0;
-            if (insertIdx > maxLegalPos) insertIdx = maxLegalPos;
+            if (cursorInCmdPos < 0) cursorInCmdPos = 0;
 
             for (wchar_t wch : pasteStr)
             {
                 if (wch == L'\r' || wch == L'\n')
                     continue;
                 char ch = static_cast<char>(wch);
-                if (insertIdx >= 0 && insertIdx <= (int)currentCmd.size())
+                if (cursorInCmdPos >= 0 && cursorInCmdPos <= (int)currentCmd.size())
                 {
-                    currentCmd.insert(insertIdx, 1, ch);
-                    insertIdx++;
-                    NppSSH_LogInfoAuto("【粘贴同步cmd插入字符：" + std::string(1, ch) + "】");
+                    currentCmd.insert(cursorInCmdPos, 1, ch);
+                    cursorInCmdPos++;
                 }
-                if (insertIdx > (int)currentCmd.size())
-                    insertIdx = static_cast<int>(currentCmd.size());
             }
             terminal->SetCmd(currentCmd.c_str());
-            NppSSH_LogInfoAuto("【粘贴同步cmd】最终：" + currentCmd);
-
-            res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
+            res = 0;
             s_bProcessingMsg = false;
             return res;
         }
-
+		// 5.剪切：Ctrl+X / Shift+Del 快捷键捕获，对齐Ctrl+C逻辑
         bool isCutHotkey = (msg == WM_KEYDOWN &&
             ((GetKeyState(VK_CONTROL) < 0 && wParam == 'X') ||
                 (GetKeyState(VK_DELETE) && GetKeyState(VK_SHIFT) < 0)));
-        if ((msg == WM_CUT || isCutHotkey) && terminal->IsCursorInEditableArea())
+        if ((msg == WM_CUT || isCutHotkey) && canEdit)
         {
-            NppSSH_LogInfoAuto("【进入剪切处理】");
-
             DWORD selStart = 0, selEnd = 0;
             ::SendMessageW(hWnd, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-            DWORD cursorPos = selStart;
-
-            // 和字符/删除/粘贴统一：获取最后一行全局起始位置
+            std::wstring wSelText(selEnd - selStart, 0);
+            SendMessageW(hWnd, EM_GETSELTEXT, (WPARAM)wSelText.size(), (LPARAM)wSelText.data());
+            std::string utf8Sel = WStringToUTF8(wSelText);
+            // 发送删除序列，这里简化：剪切=发送退格/DEL逻辑，也可以交给远端处理；当前先镜像cmd
             LONG lastLineGlobalStart = GetLastLineGlobalStart(hWnd);
-            std::string promptStr = terminal->GetPrompt();
             std::wstring wPrompt = UTF8ToWstring(promptStr);
             int promptLen = static_cast<int>(wPrompt.length());
-
-            int localCursorInLine = static_cast<int>(cursorPos) - static_cast<int>(lastLineGlobalStart);
-            int cursorInCmdPos = localCursorInLine - promptLen;
-
-            // 选中区间换算为本行偏移，再映射到cmd下标
             int localSelStart = static_cast<int>(selStart) - static_cast<int>(lastLineGlobalStart);
             int localSelEnd = static_cast<int>(selEnd) - static_cast<int>(lastLineGlobalStart);
-
             int cmdSelBegin = localSelStart - promptLen;
             int cmdSelEnd = localSelEnd - promptLen;
-
             std::string currentCmd = terminal->GetCmd();
-            const int cmdTotalLen = static_cast<int>(currentCmd.size());
-
-            // 边界保护
             if (cmdSelBegin < 0) cmdSelBegin = 0;
-            if (cmdSelEnd > cmdTotalLen) cmdSelEnd = cmdTotalLen;
-            if (cmdSelBegin >= cmdSelEnd)
+            if (cmdSelEnd > (int)currentCmd.size()) cmdSelEnd = (int)currentCmd.size();
+            if (cmdSelBegin < cmdSelEnd)
             {
-                // 没有选中内容，无需修改cmd，直接放行原生剪切
-                res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
-                NppSSH_LogInfoAuto("【剪切调试】无选中文本，不修改cmd");
-                s_bProcessingMsg = false;
-                return res;
+                currentCmd.erase(cmdSelBegin, cmdSelEnd - cmdSelBegin);
+                terminal->SetCmd(currentCmd.c_str());
             }
-
-            // 删除选中区间字符
-            int eraseCount = cmdSelEnd - cmdSelBegin;
-            currentCmd.erase(cmdSelBegin, eraseCount);
-            NppSSH_LogInfoAuto("【剪切调试】删除选中字符，数量=" + IntToStr(eraseCount));
-
-            terminal->SetCmd(currentCmd.c_str());
-            NppSSH_LogInfoAuto("【剪切同步cmd】最终：" + currentCmd);
-
             res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
             s_bProcessingMsg = false;
             return res;
         }
 
         // 6. 回车处理
+        // ============回车：统一发送 \r raw序列，不再调用ExecuteCommand整行提交============
         if (msg == WM_KEYDOWN && (wParam == VK_RETURN || wParam == 13)) {
-
-            int totalTextLen = GetWindowTextLengthW(hWnd);
-            SendMessageW(hWnd, EM_SETSEL, totalTextLen, totalTextLen);
-            SendMessageW(hWnd, EM_SCROLLCARET, 0, 0);
-
-            if (!terminal->IsCursorInEditableArea()) {
+            if (!canEdit) {
                 res = 0;
                 s_bProcessingMsg = false;
                 return res;
             }
-
-            // ============= 【从伪终端提取真实命令】=============
-            DWORD cursorPos = 0;
-            SendMessageW(hWnd, EM_GETSEL, (WPARAM)&cursorPos, NULL);
-
-            // 执行
-            NppSSH_LogInfoAuto("【执行】回车触发命令执行！光标位置=" + IntToStr((int)cursorPos)
-                + "命令===" + terminal->GetCmd() + "命令提示符===" + terminal->GetPrompt());
-
-            std::string cmdToExecute = terminal->GetCmd();
-            if (cmdToExecute.empty()) {
-                NppSSH_LogInfoAuto("【跳过】无命令可执行，仅换行");
-                terminal ->  AppendOutputText("\n" + terminal->GetPrompt());
-                res = 0;
-                s_bProcessingMsg = false;
-                return res;
-            }
-
-            // 执行命令
-            //terminal->SetIsCommandRunning(true); // 标记后台命令开始执行
-            // 立即放行，不等待
-            std::string cmdCopy = cmdToExecute;
-            int panelId = terminal->Get_panelSeqId();
-
-            std::thread([terminal, cmdCopy]() {
-                bool result = SSH_ConnectionExecuteCommand(terminal->_hwndParent, cmdCopy,false);
+            NppSSH_LogInfoAuto("【统一PTY模式】回车，发送\\r给远端PTY");
+            std::thread([terminal]() {
+                SSH_ConnectionExecuteCommand(terminal->_hwndParent, "\r", true);
                 }).detach();
-            NppSSH_LogInfoAuto("【调试】TerminalEditProc设置提示符，命令提示符====" + terminal->GetPrompt());
-            NppSSH_LogInfoAuto("【命令执行结果】面板ID=" + IntToStr(terminal->Get_panelSeqId())
-                + " 命令=" + cmdToExecute + " ，命令提示符====" + terminal->GetPrompt());
-
-            // 清空命令缓存
-            terminal->SetCmd("");
-            terminal->SetStoreContent(L"");
-
             res = 0;
             s_bProcessingMsg = false;
             return res;
         }
 
         //7. 退格、删除键统一处理
+        // ============退格 / DEL 统一发送raw序列到PTY============
         bool isDeleteKey = (msg == WM_KEYDOWN && (wParam == VK_BACK || wParam == VK_DELETE));
         if (isDeleteKey)
         {
-            bool canEdit = terminal->IsCursorInEditableArea();
             if (!canEdit)
             {
-                NppSSH_LogInfoAuto("【拦截】非可编辑区域，禁止删除操作");
+                NppSSH_LogInfoAuto("【拦截】无提示符，禁止删除");
                 res = 0;
                 s_bProcessingMsg = false;
                 return res;
             }
-
+            std::string sendSeq;
+            if (wParam == VK_BACK)
+                sendSeq = "\x08";
+            else
+                sendSeq = "\x1b[3~";
+            std::thread([terminal, sendSeq]() {
+                SSH_ConnectionExecuteCommand(terminal->_hwndParent, sendSeq, true);
+                }).detach();
+            NppSSH_LogInfoAuto("【统一PTY模式】删除按键发送raw序列");
+            // 本地cmd镜像同步
             DWORD selStart = 0, selEnd = 0;
             ::SendMessageW(hWnd, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
             DWORD cursorPos = selStart;
-
-            // 获取最后一行全局起始位置
             LONG lastLineGlobalStart = GetLastLineGlobalStart(hWnd);
-
-            std::string promptStr = terminal->GetPrompt();
             std::wstring wPrompt = UTF8ToWstring(promptStr);
             int promptLen = static_cast<int>(wPrompt.length());
-
-            // 本行光标偏移（变量名与字符输入保持一致）
             int localCursorInLine = static_cast<int>(cursorPos) - static_cast<int>(lastLineGlobalStart);
             int cursorInCmdPos = localCursorInLine - promptLen;
-            if (cursorInCmdPos < 0)
-                cursorInCmdPos = 0;
-
-            // 退格特殊保护逻辑
+            if (cursorInCmdPos < 0) cursorInCmdPos = 0;
+            std::string currentCmd = terminal->GetCmd();
+            bool isCmdModified = false;
             if (wParam == VK_BACK)
             {
                 if (localCursorInLine == promptLen)
                 {
-                    NppSSH_LogInfoAuto("【拦截】退格：光标紧贴提示符末尾，禁止回删prompt");
+                    NppSSH_LogInfoAuto("【退格】光标紧贴提示符末尾，保护prompt");
                     res = 0;
                     s_bProcessingMsg = false;
                     return res;
                 }
-            }
-
-            std::string currentCmd = terminal->GetCmd();
-            NppSSH_LogInfoAuto("【删除调试】currentCmd=" + currentCmd);
-            NppSSH_LogInfoAuto("【删除调试】localCursorInLine=" + IntToStr(localCursorInLine) + ",cursorInCmdPos=" + IntToStr(cursorInCmdPos));
-
-            bool isCmdModified = false;
-            if (wParam == VK_BACK)
-            {
-                // 退格：删除光标前一个字符
-                if (cursorInCmdPos > 0 && cursorInCmdPos <= static_cast<int>(currentCmd.length()))
+                if (cursorInCmdPos > 0 && cursorInCmdPos <= (int)currentCmd.length())
                 {
                     currentCmd.erase(cursorInCmdPos - 1, 1);
                     isCmdModified = true;
-                    NppSSH_LogInfoAuto("【同步cmd】退格删除字符");
                 }
             }
             else if (wParam == VK_DELETE)
             {
-                // DEL键：删除光标当前位置字符
-                if (cursorInCmdPos < static_cast<int>(currentCmd.length()))
+                if (cursorInCmdPos < (int)currentCmd.length())
                 {
                     currentCmd.erase(cursorInCmdPos, 1);
                     isCmdModified = true;
-                    NppSSH_LogInfoAuto("【同步cmd】DEL删除字符");
                 }
             }
-
             if (isCmdModified)
             {
                 terminal->SetCmd(currentCmd.c_str());
-                NppSSH_LogInfoAuto("【同步cmd】删除后命令=" + currentCmd);
             }
-
-            // 交给原生RichEdit执行删除
-            res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
-            NppSSH_LogInfoAuto("【放行】删除按键操作");
+            res = 0;
             s_bProcessingMsg = false;
             return res;
         }
         
         // HOME / END 键合并处理
+        // ============ HOME / END 键：发送ANSI序列给PTY ============
         bool isHomeOrEndKey = (msg == WM_KEYDOWN && (wParam == VK_HOME || wParam == VK_END));
-        if (isHomeOrEndKey)
+        if (isHomeOrEndKey && canEdit)
         {
-            std::string promptStr = terminal->GetPrompt();
-            std::string currentCmd = terminal->GetCmd();
-
-            // 判断prompt和cmd都不为空，执行自定义光标跳转逻辑
-            if (!promptStr.empty())
-            {
-                std::wstring wPrompt = UTF8ToWstring(promptStr);
-                int promptLen = static_cast<int>(wPrompt.length());
-                std::wstring wCmd = UTF8ToWstring(currentCmd);
-                int cmdLen = static_cast<int>(wCmd.length());
-
-                // 复用工具函数获取最后一行全局起始位置，变量命名保持统一
-                LONG lastLineGlobalStart = GetLastLineGlobalStart(hWnd);
-                DWORD targetGlobalCursorPos = 0;
-
-                if (wParam == VK_HOME)
-                {
-                    // HOME：跳转到提示符末尾（命令输入区开头）
-                    targetGlobalCursorPos = static_cast<DWORD>(lastLineGlobalStart + promptLen);
-                    NppSSH_LogInfoAuto("【HOME键】光标跳转至提示符末尾");
-                }
-                else if (wParam == VK_END)
-                {
-                    // END：跳转到prompt + cmd整体末尾，也就是命令结尾
-                    targetGlobalCursorPos = static_cast<DWORD>(lastLineGlobalStart + promptLen + cmdLen);
-                    NppSSH_LogInfoAuto("【END键】光标跳转至命令末尾");
-                }
-
-                // 设置光标，无选中
-                ::SendMessageW(hWnd, EM_SETSEL, targetGlobalCursorPos, targetGlobalCursorPos);
-                res = 0;
-                s_bProcessingMsg = false;
-                return res;
-            }
-            // 不满足条件：拦截原生HOME/END，不放行RichEdit默认行为
-            NppSSH_LogInfoAuto("【HOME/END键】条件不满足，拦截原生按键");
+            std::string sendSeq;
+            if (wParam == VK_HOME)
+                sendSeq = "\033[H";
+            else
+                sendSeq = "\033[F";
+            std::thread([terminal, sendSeq]() {
+                SSH_ConnectionExecuteCommand(terminal->_hwndParent, sendSeq, true);
+                }).detach();
             res = 0;
             s_bProcessingMsg = false;
             return res;
         }
 
         // 9. 字符输入
-        if (msg == WM_CHAR && wParam >= 0x20 && wParam <= 0x7E) {
-            canEdit = terminal->IsCursorInEditableArea();
-            if (!canEdit) {
-                NppSSH_LogInfoAuto("【拦截】非可编辑区域，禁止字符输入！");
+        // ============字符输入 WM_CHAR（含中文输入法输出字符）统一发送raw给PTY，本地cmd镜像 ============
+        if (msg == WM_CHAR)
+        {
+            if (!canEdit)
+            {
+                NppSSH_LogInfoAuto("【拦截】无提示符，禁止字符输入！");
                 res = 0;
+                s_bProcessingMsg = false;
+                return res;
             }
-            else {
+            DWORD selStart = 0, selEnd = 0;
+            ::SendMessageW(hWnd, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+            DWORD cursorPos = selStart;
+            LONG lastLineGlobalStart = GetLastLineGlobalStart(terminal->Get_TerminalHandle());
+            std::wstring wPrompt = UTF8ToWstring(promptStr);
+            int promptLen = (int)wPrompt.length();
+            int localCursorInLine = static_cast<int>(cursorPos) - static_cast<int>(lastLineGlobalStart);
+            int cursorInCmdPos = localCursorInLine - promptLen;
+            if (cursorInCmdPos < 0)
+                cursorInCmdPos = 0;
+            std::string currentCmd = terminal->GetCmd();
 
-                DWORD selStart = 0, selEnd = 0;
-                ::SendMessageW(hWnd, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-                DWORD cursorPos = selStart;
+            // 宽字符转UTF8发送远端PTY，支持中文
+            std::wstring wSingleCh(1, (wchar_t)wParam);
+            std::string utf8Ch = WStringToUTF8(wSingleCh);
+            std::thread([terminal, utf8Ch]() {
+                SSH_ConnectionExecuteCommand(terminal->_hwndParent, utf8Ch, true);
+                }).detach();
 
-                LONG lastLineGlobalStart = GetLastLineGlobalStart(terminal->Get_TerminalHandle());
-
-                std::string promptStr = terminal->GetPrompt();
-                std::wstring wPrompt = UTF8ToWstring(promptStr);
-                int promptLen = (int)wPrompt.length();
-                std::wstring wLastLine = terminal->GetStoreContent();
-                wLastLine = CleanrrW(wLastLine);
-                int lastLineTotalLen = static_cast<int>(wLastLine.length());
-                int localCursorInLine = static_cast<int>(cursorPos) - static_cast<int>(lastLineGlobalStart);
-                int cursorInCmdPos = localCursorInLine - promptLen;
-                if (cursorInCmdPos < 0)
-                    cursorInCmdPos = 0;
-
-                std::string currentCmd = terminal->GetCmd();
-                char c = static_cast<char>(wParam);
-
-                if (cursorInCmdPos < static_cast<int>(currentCmd.length())) {
-                    currentCmd.insert(cursorInCmdPos, 1, c);
-                    NppSSH_LogInfoAuto("【同步cmd】插入字符：" + std::string(1, c));
-                }
-                else
-                {
-                    // 场景2：光标在命令末尾之后，直接追加字符
-                    currentCmd += c;
-                    NppSSH_LogInfoAuto("【同步cmd】末尾追加字符：" + std::string(1, c));
-                }
-                terminal->SetCmd(currentCmd.c_str());
-                terminal->StoreTerminalContent((wchar_t)wParam);// 更新最后一行存储
-
-                // 直接调用原过程，不要额外处理
-                res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
-                NppSSH_LogInfoAuto("【放行】可编辑区域字符输入！currentCmd.c_str()====" + currentCmd);
+            // 本地cmd镜像
+            if (cursorInCmdPos < (int)currentCmd.length()) {
+                currentCmd.insert(cursorInCmdPos, utf8Ch);
             }
+            else
+            {
+                currentCmd += utf8Ch;
+            }
+            terminal->SetCmd(currentCmd.c_str());
+            terminal->StoreTerminalContent((wchar_t)wParam);
+            res = 0; // 拦截RichEdit本地绘制，UI由远端WM_APPEND_OUTPUT_TEXT渲染
             s_bProcessingMsg = false;
             return res;
         }
 
         // 非字符输入的其他消息
-        else if (!canEdit) {
+        if (!canEdit) {
             if (isKeyboardMsg) {
-                NppSSH_LogInfoAuto("【拦截】非可编辑区域，禁止操作！msg=" + IntToStr(msg) + " wParam=" + IntToStr(wParam));
+                NppSSH_LogInfoAuto("【拦截】无提示符，禁止操作！msg=" + IntToStr(msg));
                 res = 0;
             }
             else {
                 res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
-                NppSSH_LogInfoAuto("【非字符输入最终放行】可编辑区域合法操作！msg=" + IntToStr(msg) + " wParam=" + IntToStr(wParam));
             }
         }
         else {
             res = CallWindowProc(oldProc, hWnd, msg, wParam, lParam);
-            NppSSH_LogInfoAuto("【放行】可编辑区域合法操作！msg=" + IntToStr(msg) + " wParam=" + IntToStr(wParam));
         }
 
     }
@@ -1272,9 +1268,13 @@ SSHTermHandle::SSHTermHandle() {
 
     _prompt = "";               // 命令提示符（迁移自Prompt）
     _isCommandRunning = false; // 标记后台命令是否正在执行
+    _isCommandhistory = false; // 标记是否历史命令
+    _bRenderingOutput = false;
+	_bSkipLineAfterOSC = false;
     _hwndParent = nullptr;
     _hTerminal = nullptr;
     _cmd = ""; // 或根据实际类型初始化，比如空字符串
+	_oscBuf = ""; // OSC缓存
     _oldEditProc = nullptr;
 }
 // 析构函数：释放资源，防止内存泄漏
@@ -1570,36 +1570,34 @@ void SSHTermHandle::SizeSSHTermHandle(HWND hParent) {//hParent=面板的_hSelf
 * 追加伪终端终端模拟内容
 */
 void SSHTermHandle::AppendOutputText(const std::string& text) {
+    
     // 空文本防护，避免非法字符串触发弹框
     if (text.empty() || !_hTerminal) {
         NppSSH_LogWarnAuto("AppendOutputText: 文本或伪终端为空");
         return;
     }
-    // ✅ 防止子类化未完成就发消息
+    // 防止子类化未完成就发消息
     if (!_initialized) {
         NppSSH_LogWarnAuto("AppendOutputText: 伪终端尚未初始化完成，丢弃输出");
         return;
     }
-
-
-    NppSSH_LogInfoAuto("输出服务器结果到输出框" + std::string(text));
-
+    NppSSH_LogInfoAuto("原始结果" + std::string(text));
+    DeBugOutPutText(text);
     std::string cleanText = text;
-    NppSSH_LogInfoAuto("【原始字符内容=======================================】");
-    DeBugOutPutText(cleanText);
 
     // 1、转宽字符
     std::wstring rawW = UTF8ToWstring(cleanText);
     // 2、统一换行预处理（删除全部\r、合并连续\n）
-    std::wstring normW = NormalizeTerminalLineFeed(rawW);
-
-    std::wstring* wtext = new std::wstring(normW);
-    NppSSH_LogInfoAuto("【原始宽字符内容=======================================】");
+    //std::wstring normW = NormalizeTerminalLineFeed(rawW);
+    
+    std::wstring* wtext = new std::wstring(rawW);
     NppSSH_LogInfoAuto("【原始宽字符内容】" + WStringToLogStr(*wtext));
-    NppSSH_LogInfoAuto("【原始宽字符内容,删除全部\\r、合并连续\\n处理后=======================================】");
+    //NppSSH_LogInfoAuto("【原始宽字符内容,删除全部\\r、合并连续\\n处理后=======================================】");
     DeBugOutPutText(wtext->c_str());
 
     // 投递到主线程（绝对安全）
+    count++;
+    NppSSH_LogInfoAuto("调用次数====" + IntToStr(count));
 
     PostMessage(_hTerminal, WM_APPEND_OUTPUT_TEXT, 0, (LPARAM)wtext);
 }

@@ -1195,7 +1195,7 @@ LONG GetLastLineGlobalStart(HWND hTerminal)
         tr.lpstrText = chBuf;
         ::SendMessageW(hTerminal, EM_GETTEXTRANGE, 0, (LPARAM)&tr);
         WCHAR ch = chBuf[0];
-        if (ch == L'\r')
+        if (ch == L'\r' || ch == L'\n') // 同时识别\r \n
         {
             lastLineGlobalStart = i;
             break;
