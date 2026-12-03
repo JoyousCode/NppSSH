@@ -32,6 +32,8 @@ endif()
 if(MSVC)
     # 强制 UTF-8 + Unicode + 64位 + 动态CRT
     add_compile_options("/source-charset:utf-8" "/execution-charset:utf-8")
+    # 仅C源码启用C99标准，C++不受影响
+    add_compile_options("$<$<COMPILE_LANGUAGE:C>:/std:c99>")
     add_compile_definitions(
         UNICODE 
         _UNICODE 
@@ -46,62 +48,49 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(LIBSSH2_INC "${CMAKE_SOURCE_DIR}/src/res/sshlib2_install_x64/include")
 set(LIBSSH2_LIB "${CMAKE_SOURCE_DIR}/src/res/sshlib2_install_x64/lib/libssh2.lib")
+set(LIBVTERM_ROOT "${CMAKE_SOURCE_DIR}/src/res/libvterm")
+set(LIBVTERM_INC "${LIBVTERM_ROOT}/include")
+set(LIBVTERM_SRC "${LIBVTERM_ROOT}/src")
 
 add_library(NppSSH SHARED
     src/PluginDefinition.cpp
     src/SSHClient.cpp
-    src/PluginDefinition.h
-    src/PluginInterface.h
-    src/Scintilla.h
-    src/Sci_Position.h
-    src/menuCmdID.h
-    src/Notepad_plus_msgs.h
-    src/SSHClient.h
-    src/DockingFeature/Docking.h
-    src/DockingFeature/DockingDlgInterface.h
-    src/DockingFeature/dockingResource.h
+    
     src/DockingFeature/GoToLineDlg.cpp
-    src/DockingFeature/GoToLineDlg.h
-    src/DockingFeature/resource.h
+    
     src/DockingFeature/StaticDialog.cpp
-    src/DockingFeature/StaticDialog.h
-    src/DockingFeature/Window.h
-    src/Resource.h
+    
     src/NppPluginSSH.cpp
     src/SSHClient.rc
 
     src/windows/SSHWindow.cpp
-    src/Windows/SSHWindow.h
-    src/Windows/SSHTermPanel.h
+    
     src/Windows/SSHTermPanel.cpp
-    src/Windows/SSHConnection.h
+    
     src/Windows/SSHConnection.cpp
-    src/SSHSettings.h
+    
     src/SSHSettings.cpp
 
-    src/res/connect.ico
-    src/res/disconnect.ico
-    src/res/EyeHide.ico
-    src/res/EyeShow.ico
-    src/res/nppssh.ico
-    src/res/putty.ico
-    src/res/selectfile.ico
-    src/res/close.ico
-    src/Windows/SSHLog.h
+    
     src/Windows/SSHLog.cpp
-    src/Windows/SSHTerminal.h
+    
     src/Windows/SSHTerminal.cpp
-    src/Windows/SSHUtil.h
     src/Windows/SSHUtil.cpp
-    src/SSHClassUtil.h
-    src/Windows/SSHBasePanel.h
+    
     src/Windows/SSHBasePanel.cpp
-    src/Windows/SSHAppPanel.h
     src/Windows/SSHAppPanel.cpp
-    src/Windows/SSHLoginModal.h
     src/Windows/SSHLoginModal.cpp
-    src/Windows/SSHTermHandle.h
     src/Windows/SSHTermHandle.cpp
+
+    ${LIBVTERM_SRC}/encoding.c
+    ${LIBVTERM_SRC}/keyboard.c
+    ${LIBVTERM_SRC}/mouse.c
+    ${LIBVTERM_SRC}/parser.c
+    ${LIBVTERM_SRC}/pen.c
+    ${LIBVTERM_SRC}/screen.c
+    ${LIBVTERM_SRC}/state.c
+    ${LIBVTERM_SRC}/unicode.c
+    ${LIBVTERM_SRC}/vterm.c
 )
 # 新增：指定 RC 文件为资源编译（Windows 特有）
 if(WIN32)
@@ -114,9 +103,14 @@ endif()
 
 
 target_include_directories(NppSSH PRIVATE
+    ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/res
     ${LIBSSH2_INC}
     ${CMAKE_SOURCE_DIR}/src/res/json
+    ${LIBVTERM_SRC}/encoding
+    ${LIBVTERM_SRC}
+    ${LIBVTERM_INC}
 )
 target_link_libraries(NppSSH PRIVATE
     ${LIBSSH2_LIB}
@@ -132,12 +126,30 @@ target_link_libraries(NppSSH PRIVATE
     version.lib
     msimg32
 )
+# NO_STRICT
 target_compile_definitions(NppSSH PRIVATE
     WIN32_LEAN_AND_MEAN
     _WINSOCKAPI_
     UNICODE
     _UNICODE
     NOMINMAX
+    
+)
+set(LIBVTERM_C_SRCS
+    ${LIBVTERM_SRC}/encoding.c
+    ${LIBVTERM_SRC}/keyboard.c
+    ${LIBVTERM_SRC}/mouse.c
+    ${LIBVTERM_SRC}/parser.c
+    ${LIBVTERM_SRC}/pen.c
+    ${LIBVTERM_SRC}/screen.c
+    ${LIBVTERM_SRC}/state.c
+    ${LIBVTERM_SRC}/unicode.c
+    ${LIBVTERM_SRC}/vterm.c
+)
+# 对libvterm源码关闭警告，避免大量C代码告警干扰项目
+set_source_files_properties(${LIBVTERM_C_SRCS}
+    PROPERTIES
+        COMPILE_OPTIONS "/W0"
 )
 
 set_target_properties(NppSSH PROPERTIES

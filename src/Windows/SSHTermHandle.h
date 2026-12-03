@@ -1,6 +1,11 @@
 // SSHTermHandle.h模拟终端的头文件，只做声明
 #pragma once
 #include "SSHWindow.h"
+extern "C" {
+#include "vterm.h"
+#include "vterm_keycodes.h"
+}
+
 
 //#pragma comment(lib, "msftedit.lib")
 // PTY 特性配置（适配不同终端类型的核心）
@@ -140,9 +145,12 @@ public:
     std::wstring GetStoreContent()const { return _oldStoreContent; }//获取存储内容
     void SetStoreContent(const std::wstring& lastLineStr) { _oldStoreContent = lastLineStr; }
     //void SetAppendStoreContent(const std::wstring wstr) { _oldStoreContent = std::move(wstr); }
-
+    void TestLibVTermIntegrate();
 
 private:
+    VTerm* m_test_vterm = nullptr;
+    VTermScreen* m_test_screen = nullptr;
+
     HWND _hTerminal;
     HWND _hwndParent = nullptr;
     bool _initialized = false;

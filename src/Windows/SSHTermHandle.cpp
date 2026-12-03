@@ -1279,6 +1279,15 @@ SSHTermHandle::SSHTermHandle() {
 }
 // 析构函数：释放资源，防止内存泄漏
 SSHTermHandle::~SSHTermHandle() {
+    if (m_test_vterm != nullptr)
+    {
+        // ⚠️风险：如果没有清空回调，vterm_free内部依然会调用旧回调！
+        vterm_output_set_callback(m_test_vterm, nullptr, nullptr); // 增加这一行！！！
+        vterm_free(m_test_vterm);
+        m_test_vterm = nullptr;
+        m_test_screen = nullptr;
+        NppSSH_LogInfoAuto("测试vterm资源已经释放");
+    }
     if (_hTerminal && _oldEditProc) {
         // 清理窗口属性（新增）
         RemoveProp(_hTerminal, _titleBuf);
@@ -1474,7 +1483,8 @@ HWND SSHTermHandle::InitTerminalEditBox(HWND hParent) {
             + " 新过程：" + PtrToHexStr(TerminalEditProc));
     }
     _initialized = true;
-    //MessageBoxW(s_nppData._nppHandle, L"终端伪终端初始化完成 ✅", L"成功", MB_OK);
+	
+    //MessageBoxW(g_nppData._nppHandle, L"终端伪终端初始化完成 ✅", L"成功", MB_OK);
     return _hTerminal;
 }
 
@@ -1598,6 +1608,9 @@ void SSHTermHandle::AppendOutputText(const std::string& text) {
     // 投递到主线程（绝对安全）
     count++;
     NppSSH_LogInfoAuto("调用次数====" + IntToStr(count));
+    if (count == 1) {
+        TestLibVTermIntegrate();// 测试集成vterm库，确保可用
+    }
 
     PostMessage(_hTerminal, WM_APPEND_OUTPUT_TEXT, 0, (LPARAM)wtext);
 }
@@ -1768,4 +1781,93 @@ HWND SSHTermHandle_InitControlPanel(HWND hParent, int panelSeqId) {
     return _SSHTermHandle->InitTerminalEditBox(hParent);
 }
 
+void SSHTermHandle::TestLibVTermIntegrate() {
+    NppSSH_LogInfoAuto("======开始libvterm集成测试======");
+    m_test_vterm = vterm_new(80, 24);
+    if (!m_test_vterm)
+    {
+        NppSSH_LogInfoAuto("libvterm测试失败：vterm_new 返回nullptr");
+        return;
+    }
+    NppSSH_LogInfoAuto("vterm_new(80,24) 创建成功");
+
+    m_test_screen = vterm_obtain_screen(m_test_vterm);
+    if (!m_test_screen)
+    {
+        NppSSH_LogInfoAuto("libvterm测试失败：vterm_obtain_screen nullptr");
+        vterm_free(m_test_vterm);
+        m_test_vterm = nullptr;
+        return;
+    }
+    NppSSH_LogInfoAuto("vterm_obtain_screen 获取screen成功");
+
+    // 重置screen，清空初始脏区域，部分libvterm版本必需
+    vterm_screen_reset(m_test_screen, 1);
+
+    std::string* pOutputCapture = new std::string();
+
+    // ✅空捕获lambda，用于output回调
+    auto outputCb = [](const char* s, size_t len, void* user)
+        {
+            std::string* pOut = reinterpret_cast<std::string*>(user);
+            // 双重判空，防止libvterm传入空指针
+            if (pOut == nullptr || s == nullptr || len == 0)
+                return;
+            pOut->append(s, len);
+        };
+    // 注册回调
+    vterm_output_set_callback(m_test_vterm, outputCb, pOutputCapture);
+
+    // 送入ANSI测试文本
+    const char test_ansi[] = "\x1B[31mHello libvterm RED TEXT!\x1B[0m\n";
+    size_t feedBytes = vterm_input_write(m_test_vterm, test_ansi, sizeof(test_ansi) - 1);
+    NppSSH_LogInfoAuto(std::string("vterm_input_write 处理字节数=") + std::to_string(feedBytes));
+
+    // =========【关键新增】刷脏区，将解析结果同步到screen显存=========
+    vterm_screen_flush_damage(m_test_screen);
+    NppSSH_LogInfoAuto("vterm_screen_flush_damage 执行完成");
+
+    // 发送向上按键，libvterm生成转义序列，触发output回调写入pOutputCapture
+    vterm_keyboard_key(m_test_vterm, VTERM_KEY_UP, VTERM_MOD_NONE);
+
+    // 打印捕获的按键输出序列
+    std::string keyDump;
+    for (size_t i = 0; i < pOutputCapture->size(); ++i)
+    {
+        char buf[8];
+        sprintf_s(buf, "\\x%02x", static_cast<uint8_t>((*pOutputCapture)[i]));
+        keyDump += buf;
+    }
+    NppSSH_LogInfoAuto("VTERM_KEY_UP 生成发送序列: " + keyDump);
+
+    NppSSH_LogInfoAuto("【调试】准备执行 vterm_screen_get_cell");
+    VTermScreenCell cell{};
+    VTermPos pos{ 0,0 };
+    int retGetCell = vterm_screen_get_cell(m_test_screen, pos, &cell);
+    uint32_t codepoint = cell.chars[0];
+    std::string logMsg;
+    logMsg += "读取cell(0,0) 返回=";
+    logMsg += std::to_string(retGetCell);
+    logMsg += " , codepoint=";
+    logMsg += std::to_string(codepoint);
+    logMsg += " (expected 'H' =72)";
+    NppSSH_LogInfoAuto(logMsg);
+
+    if (!VTERM_COLOR_IS_DEFAULT_FG(&cell.fg))
+    {
+        NppSSH_LogInfoAuto("cell(0,0) 前景色非默认，解析ANSI红色生效");
+    }
+
+    NppSSH_LogInfoAuto("======libvterm集成测试完成，API调用全部执行完毕======");
+
+    // ✅ 顺序保护：先解除回调，再释放堆内存，避免回调访问野指针
+    vterm_output_set_callback(m_test_vterm, nullptr, nullptr);
+    delete pOutputCapture;
+    pOutputCapture = nullptr;
+
+    vterm_free(m_test_vterm);
+    m_test_vterm = nullptr;
+    m_test_screen = nullptr;
+    NppSSH_LogInfoAuto("测试vterm资源已经释放");
+}
 

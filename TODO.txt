@@ -95,3 +95,57 @@ SSHLog.bat					监听项目日志打印（部署项目后测试专用）
 > 临时文件延时删除存在问题，如果Putty软件启动还未执行任务，就会报错。【问题消失】
 
 > 实现SSHAppPanel面板的WinSCP调用按钮（待定）
+
+
+    ${LIBVTERM_SRC}/fullwidth.inc
+    ${LIBVTERM_SRC}/utf8.h
+    ${LIBVTERM_SRC}/rect.h
+    ${LIBVTERM_SRC}/vterm_internal.h
+    
+    ${LIBVTERM_SRC}/encoding/DECdrawing.inc
+    ${LIBVTERM_SRC}/encoding/DECdrawing.tbl
+    ${LIBVTERM_SRC}/encoding/uk.inc
+    ${LIBVTERM_SRC}/encoding/uk.tbl
+    ${LIBVTERM_INC}/vterm.h
+    ${LIBVTERM_INC}/vterm_keycodes.h
+
+
+	
+    src/Windows/SSHTermHandle.h
+	
+    src/Windows/SSHLoginModal.h
+	src/SSHClassUtil.h
+    src/Windows/SSHBasePanel.h
+    
+    src/Windows/SSHAppPanel.h
+	
+    src/Windows/SSHUtil.h
+	src/Windows/SSHTerminal.h
+	src/res/connect.ico
+    src/res/disconnect.ico
+    src/res/EyeHide.ico
+    src/res/EyeShow.ico
+    src/res/nppssh.ico
+    src/res/putty.ico
+    src/res/selectfile.ico
+    src/res/close.ico
+    src/Windows/SSHLog.h
+	src/SSHSettings.h
+	src/Windows/SSHConnection.h
+	src/Windows/SSHWindow.h
+    src/Windows/SSHTermPanel.h
+	src/DockingFeature/StaticDialog.h
+    src/DockingFeature/Window.h
+    src/Resource.h
+	src/DockingFeature/GoToLineDlg.h
+    src/DockingFeature/resource.h
+	src/PluginDefinition.h
+    src/PluginInterface.h
+    src/Scintilla.h
+    src/Sci_Position.h
+    src/menuCmdID.h
+    src/Notepad_plus_msgs.h
+    src/SSHClient.h
+    src/DockingFeature/Docking.h
+    src/DockingFeature/DockingDlgInterface.h
+    src/DockingFeature/dockingResource.h

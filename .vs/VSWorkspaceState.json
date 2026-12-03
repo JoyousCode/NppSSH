@@ -17,7 +17,9 @@
     "\\out\\build",
     "\\src",
     "\\src\\res",
-    "\\src\\res\\sshlib2_install_x64",
+    "\\src\\res\\libvterm",
+    "\\src\\res\\libvterm\\include",
+    "\\src\\res\\libvterm\\src",
     "\\src\\Windows"
   ],
   "SelectedNode": "\\CMakeLists.txt",
